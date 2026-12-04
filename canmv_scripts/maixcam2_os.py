@@ -372,6 +372,8 @@ def main():
     import sys
     if "/sdcard" not in sys.path:
         sys.path.insert(0, "/sdcard")
+    if hasattr(os, "exitpoint"):
+        os.exitpoint(os.EXITPOINT_ENABLE)
     import maix as _maix
 
     kmodels = count_kmodels()
@@ -430,6 +432,8 @@ def main():
 
     try:
         while True:
+            if hasattr(os, "exitpoint"):
+                os.exitpoint()
             clock.tick()
             fps = clock.fps()
             tap = touch.poll_tap()
@@ -444,6 +448,8 @@ def main():
                     app = TILES[row * 4 + col][0]
                 elif kev == "short":
                     app = "yolo"
+                if hasattr(os, "exitpoint"):
+                    os.exitpoint()
                 time.sleep_ms(15)
                 continue
 

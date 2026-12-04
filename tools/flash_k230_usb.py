@@ -113,14 +113,20 @@ def upload_file(cdc: K230UsbCdc, data: bytes, remote_path: str):
         cdc.raw_exec(f"import os\ntry: os.mkdir({parent!r})\nexcept OSError: pass\n")
 
     print(f"[FLASH] {remote_path} ({len(data)} bytes) ...", flush=True)
-    cdc.raw_exec(f"import gc\n_f=open({remote_path!r},'wb')\n")
-    chunk_sz = 1536
-    for i in range(0, len(data), chunk_sz):
+    cdc.raw_exec(f"import gc, ubinascii\n_f=open({remote_path!r},'wb')\n")
+    chunk_sz = 2048
+    total = len(data)
+    last_pct = -10
+    for i in range(0, total, chunk_sz):
         b64 = base64.b64encode(data[i:i + chunk_sz]).decode("ascii")
-        res = cdc.raw_exec(f"import ubinascii;_f.write(ubinascii.a2b_base64('{b64}'))\n")
+        res = cdc.raw_exec(f"_f.write(ubinascii.a2b_base64('{b64}'))\n")
         if "Traceback" in res or "Error" in res:
             raise RuntimeError(f"Write error at {remote_path} offset {i}: {res}")
-    cdc.raw_exec("_f.close(); del _f; import gc; gc.collect()\n")
+        pct = (min(total, i + chunk_sz) * 100) // max(1, total)
+        if total >= 65536 and pct >= last_pct + 20:
+            last_pct = pct
+            print(f"  ... {pct}% ({min(total, i + chunk_sz) // 1024} / {total // 1024} KB)", flush=True)
+    cdc.raw_exec("_f.close(); del _f; gc.collect()\n")
     print(f"  -> OK ({len(data)} bytes)")
 
 
