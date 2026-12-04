@@ -75,12 +75,29 @@ jobs:
           make k230_canmv_yahboom_maixcam2_defconfig
           make -j$(nproc)
 
-      - name: Collect Compiled K230 ELF, SD-Card Image & Bundled Model Zoo
+      - name: Collect Compiled K230 ELF, Inject Into SD Image & Package Artifacts
         run: |
           mkdir -p "$GITHUB_WORKSPACE/release_artifacts/sdcard_models"
-          find k230_sdk/output -type f \( -name "*.img*" -o -name "k230_maixcam2*" \) -exec cp -v {} "$GITHUB_WORKSPACE/release_artifacts/" \;
+          ELF_PATH="$(find k230_sdk/output -type f -name 'k230_maixcam2.elf' | head -n 1)"
+          test -n "$ELF_PATH"
+          cp -v "$ELF_PATH" "$GITHUB_WORKSPACE/release_artifacts/k230_maixcam2"
           cp -v k230_sdk/output/sdcard_overlay/models/*.mud "$GITHUB_WORKSPACE/release_artifacts/sdcard_models/" || true
           cp -v k230_sdk/output/sdcard_overlay/scripts/*.py "$GITHUB_WORKSPACE/release_artifacts/" || true
+          find k230_sdk/output -type f -name "*.img*" -exec cp -v {} "$GITHUB_WORKSPACE/release_artifacts/" \;
+          # Inject k230_maixcam2 ELF, .mud manifests, and boot_maixos.py directly into FAT32 Part 2 of the .img!
+          IMG_FILE="$(find "$GITHUB_WORKSPACE/release_artifacts" -maxdepth 1 -type f -name 'Yahboom-K230-MaixCAM2*.img' | head -n 1)"
+          if [ -n "$IMG_FILE" ]; then
+            PART2_OFF="$(python3 -c "import struct; d=open('$IMG_FILE','rb').read(512); print(struct.unpack('<I', d[446+16+8:446+16+12])[0]*512)")"
+            echo "Injecting k230_maixcam2 ELF + models + boot_maixos.py into $IMG_FILE (Part2 offset=$PART2_OFF)"
+            mmd   -i "${IMG_FILE}@@${PART2_OFF}" ::/app ::/models ::/scripts || true
+            mcopy -o -i "${IMG_FILE}@@${PART2_OFF}" "$GITHUB_WORKSPACE/release_artifacts/k230_maixcam2" ::/app/k230_maixcam2
+            mcopy -o -i "${IMG_FILE}@@${PART2_OFF}" "$GITHUB_WORKSPACE/release_artifacts/sdcard_models/"*.mud ::/models/
+            mcopy -o -i "${IMG_FILE}@@${PART2_OFF}" "$GITHUB_WORKSPACE/release_artifacts/boot_maixos.py" ::/scripts/boot_maixos.py
+            mcopy -o -i "${IMG_FILE}@@${PART2_OFF}" "$GITHUB_WORKSPACE/release_artifacts/boot_maixos.py" ::/main.py
+            gzip -kf -1 "$IMG_FILE"
+            md5sum "${IMG_FILE}.gz" > "${IMG_FILE}.gz.md5"
+            rm -f "$IMG_FILE"
+          fi
           ls -lh "$GITHUB_WORKSPACE/release_artifacts"
 
       - name: Upload Compiled K230 MaixCAM 2 Firmware & ELF

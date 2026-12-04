@@ -60,6 +60,7 @@ $(BIN): $(OBJS) .FORCE | $(OBJ_DIRS)
 	@echo "[LD] $@"
 	$(Q)$(CXX) $(CXX_FLAGS) $(OBJS) $(LDFLAGS) -o $@
 	$(Q)$(STRIP) $@
+	$(Q)cp -f $@ $(BUILD)/k230_maixcam2.elf
 
 $(BUILD)/maix/pocketpy.o: maix/pocketpy.c | $(OBJ_DIRS)
 	@echo "[CC] $<"
