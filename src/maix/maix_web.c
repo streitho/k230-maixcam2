@@ -1,0 +1,884 @@
+#include "maix_web.h"
+#include "maix_ai.h"
+#include "maix_ble.h"
+#include "../hal/k230_rvv_kernels.h"
+#include "../net/maixvision_server.h"
+#include "maix_camera.h"
+#include "maix_comm.h"
+#include "maix_hw.h"
+#include "maix_py.h"
+#include "maix_ui.h"
+#include "maix_vec3d.h"
+#include "maix_wifi.h"
+
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cJSON.h"
+#include "esp_heap_caps.h"
+#include "esp_http_server.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+static const char *TAG = "maix_web";
+
+static httpd_handle_t s_srv_ide = NULL;
+static httpd_handle_t s_srv_stream = NULL;
+
+/* Full-screen live camera viewer (served on Hotspot root 192.168.4.1/ and /live) */
+static const char k_fullscreen_html[] =
+"<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+"<title>MaixP4-EYE Live</title><style>"
+"html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden}"
+"#v{width:100vw;height:100vh;object-fit:contain;display:block;background:#000}"
+"#ide{position:fixed;right:10px;bottom:10px;padding:5px 9px;background:rgba(15,23,42,.55);color:#cbd5e1;"
+"border:1px solid rgba(148,163,184,.35);border-radius:6px;font:12px system-ui,sans-serif;text-decoration:none;opacity:.45}"
+"#ide:hover{opacity:1;color:#00f5d4;border-color:#00f5d4}"
+"</style></head><body>"
+"<img id='v' alt='Live'>"
+"<a id='ide' href='/ide'>Web IDE</a>"
+"<script>"
+"const v=document.getElementById('v');"
+"function go(){const sp=location.port?(parseInt(location.port)+1):81;v.src='http://'+location.hostname+':'+sp+'/stream?t='+Date.now();}"
+"v.onerror=()=>setTimeout(go,1200);"
+"v.ondblclick=()=>{if(!document.fullscreenElement)document.documentElement.requestFullscreen().catch(()=>{});else document.exitFullscreen().catch(()=>{});};"
+"go();"
+"</script></body></html>";
+
+/* Interactive 3D Vector Model Viewer (/3d) — offline-ready canvas 3D engine +
+ * Phone IMU (DeviceOrientationEvent) tilt-to-orbit + Three.js JSON & glTF 2.0 download */
+static const char k_vec3d_html[] =
+"<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+"<title>MaixP4-EYE 3D Vector Model</title><style>"
+"html,body{margin:0;height:100%;background:#060a16;color:#e2e8f0;font-family:system-ui,sans-serif;overflow:hidden}"
+"#c{width:100vw;height:100vh;display:block;touch-action:none}"
+".bar{position:fixed;top:10px;left:10px;right:10px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;z-index:2}"
+"button,a.btn{background:rgba(19,27,49,.85);color:#f8fafc;border:1px solid #334155;border-radius:6px;padding:6px 10px;font-size:12px;cursor:pointer;text-decoration:none}"
+"button:hover,a.btn:hover{border-color:#00f5d4}button.on{background:#0f766e;border-color:#14b8a6}"
+"#st{font-size:12px;color:#38bdf8;margin-left:auto;background:rgba(6,10,22,.7);padding:4px 8px;border-radius:6px}"
+"</style></head><body>"
+"<div class='bar'>"
+"<button id='bLive' class='on' onclick='toggleLive()'>Live: ON</button>"
+"<button id='bTex' class='on' onclick='toggleTex()'>Tex: ON</button>"
+"<button id='bImu' onclick='toggleImu()'>Phone IMU: OFF</button>"
+"<button onclick='resetView()'>Reset</button>"
+"<button onclick=\"fetch('/api/vec3d/save',{method:'POST'}).then(r=>r.text()).then(alert)\">Save SD</button>"
+"<a class='btn' href='/api/vec3d/gltf' download='vec3d_model.gltf'>.gltf</a>"
+"<a class='btn' href='/api/vec3d/model' download='vec3d_model.three.json'>.three.json</a>"
+"<a class='btn' href='/api/vec3d/texture.jpg' download='vec3d_tex.jpg'>_tex.jpg</a>"
+"<a class='btn' href='/ide'>IDE</a>"
+"<span id='st'>Loading...</span></div>"
+"<canvas id='c'></canvas><script>"
+"const cv=document.getElementById('c'),ctx=cv.getContext('2d');"
+"let W=0,H=0,nodes=[],edges=[],tris=[],yaw=0,pitch=0,dist=2.8,drag=false,lx=0,ly=0,live=true,showTex=true,imu=false,imuBase=null;"
+"const texImg=new Image();let texReady=false;texImg.onload=()=>{texReady=true;};"
+"function resize(){W=cv.width=innerWidth*devicePixelRatio;H=cv.height=innerHeight*devicePixelRatio;}"
+"addEventListener('resize',resize);resize();"
+"cv.onpointerdown=e=>{drag=true;lx=e.clientX;ly=e.clientY;};"
+"addEventListener('pointerup',()=>drag=false);"
+"addEventListener('pointermove',e=>{if(!drag)return;yaw+=(e.clientX-lx)*0.45;pitch=Math.max(-85,Math.min(85,pitch+(e.clientY-ly)*0.45));lx=e.clientX;ly=e.clientY;});"
+"cv.onwheel=e=>{e.preventDefault();dist=Math.max(0.8,Math.min(8,dist+e.deltaY*0.002));};"
+"function resetView(){yaw=0;pitch=0;dist=2.8;imuBase=null;}"
+"function toggleLive(){live=!live;document.getElementById('bLive').textContent='Live: '+(live?'ON':'OFF');document.getElementById('bLive').classList.toggle('on',live);}"
+"function toggleTex(){showTex=!showTex;document.getElementById('bTex').textContent='Tex: '+(showTex?'ON':'OFF');document.getElementById('bTex').classList.toggle('on',showTex);}"
+"async function toggleImu(){"
+"if(!imu&&typeof DeviceOrientationEvent!=='undefined'&&typeof DeviceOrientationEvent.requestPermission==='function'){"
+"try{await DeviceOrientationEvent.requestPermission();}catch(e){}}"
+"imu=!imu;imuBase=null;document.getElementById('bImu').textContent='Phone IMU: '+(imu?'ON':'OFF');document.getElementById('bImu').classList.toggle('on',imu);}"
+"addEventListener('deviceorientation',e=>{if(!imu||e.alpha==null)return;"
+"if(!imuBase)imuBase={a:e.alpha,b:e.beta||0};"
+"yaw=(e.alpha-imuBase.a)*1.4;pitch=Math.max(-80,Math.min(80,((e.beta||0)-imuBase.b)*1.2));});"
+"async function poll(){if(!live)return;try{const j=await(await fetch('/api/vec3d/model')).json();"
+"nodes=j.nodes||[];edges=j.edges||[];tris=j.triangles||[];"
+"if(j.hasTexture)texImg.src='/api/vec3d/texture.jpg?t='+Date.now();"
+"document.getElementById('st').textContent=`N:${nodes.length} T:${tris.length} Y:${yaw.toFixed(0)} P:${pitch.toFixed(0)}`;"
+"}catch(e){}}"
+"function proj(x,y,z,cx,cy,cz,cyw,syw,cp,sp){"
+"let px=x-cx,py=y-cy,pz=z-cz;"
+"let x1=px*cyw+pz*syw,z1=-px*syw+pz*cyw;"
+"let y2=py*cp-z1*sp,z2=py*sp+z1*cp+dist;"
+"if(z2<0.2)return null;const f=Math.min(W,H)*0.65/z2;"
+"return [W/2+x1*f,H/2-y2*f,z2];}"
+"function drawTriTex(x0,y0,x1,y1,x2,y2,u0,v0,u1,v1,u2,v2){"
+"const det=(u1-u0)*(v2-v0)-(u2-u0)*(v1-v0);if(Math.abs(det)<1e-3)return;"
+"ctx.save();ctx.beginPath();ctx.moveTo(x0,y0);ctx.lineTo(x1,y1);ctx.lineTo(x2,y2);ctx.closePath();ctx.clip();"
+"const a=((x1-x0)*(v2-v0)-(x2-x0)*(v1-v0))/det,b=((x2-x0)*(u1-u0)-(x1-x0)*(u2-u0))/det,c=x0-a*u0-b*v0;"
+"const d=((y1-y0)*(v2-v0)-(y2-y0)*(v1-v0))/det,e=((y2-y0)*(u1-u0)-(y1-y0)*(u2-u0))/det,f=y0-d*u0-e*v0;"
+"ctx.transform(a,d,b,e,c,f);ctx.drawImage(texImg,0,0);ctx.restore();}"
+"function draw(){ctx.fillStyle='#060a16';ctx.fillRect(0,0,W,H);"
+"let cx=0,cy=0,cz=-1.25;if(nodes.length){cz=0;for(const n of nodes){cx+=n[0];cy+=n[1];cz+=n[2];}cx/=nodes.length;cy/=nodes.length;cz/=nodes.length;}"
+"const yr=yaw*Math.PI/180,pr=pitch*Math.PI/180,cyw=Math.cos(yr),syw=Math.sin(yr),cp=Math.cos(pr),sp=Math.sin(pr);"
+"ctx.strokeStyle='#17243d';ctx.lineWidth=1;"
+"for(let g=-3;g<=3;g++){const a=proj(cx+g*0.45,cy-0.8,cz-1.35,cx,cy,cz,cyw,syw,cp,sp),b=proj(cx+g*0.45,cy-0.8,cz+1.35,cx,cy,cz,cyw,syw,cp,sp);"
+"if(a&&b){ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.stroke();}"
+"const c=proj(cx-1.35,cy-0.8,cz+g*0.45,cx,cy,cz,cyw,syw,cp,sp),d=proj(cx+1.35,cy-0.8,cz+g*0.45,cx,cy,cz,cyw,syw,cp,sp);"
+"if(c&&d){ctx.beginPath();ctx.moveTo(c[0],c[1]);ctx.lineTo(d[0],d[1]);ctx.stroke();}}"
+"const P=nodes.map(n=>proj(n[0],n[1],n[2],cx,cy,cz,cyw,syw,cp,sp));"
+"if(showTex&&texReady&&tris.length){"
+"const order=tris.map((t,i)=>({t,z:((P[t[0]]?.[2]||9)+(P[t[1]]?.[2]||9)+(P[t[2]]?.[2]||9))/3})).sort((a,b)=>b.z-a.z);"
+"for(const o of order){const[i0,i1,i2]=o.t;const p0=P[i0],p1=P[i1],p2=P[i2];if(!p0||!p1||!p2)continue;"
+"const n0=nodes[i0],n1=nodes[i1],n2=nodes[i2];"
+"drawTriTex(p0[0],p0[1],p1[0],p1[1],p2[0],p2[1],n0[6],n0[7],n1[6],n1[7],n2[6],n2[7]);}}"
+"ctx.lineWidth=(showTex?0.8:1.6)*devicePixelRatio;"
+"for(const e of edges){const a=P[e[0]],b=P[e[1]];if(!a||!b)continue;"
+"const n=nodes[e[0]];ctx.strokeStyle=showTex?'rgba(0,245,212,0.35)':`rgb(${Math.max(40,n[3])},${Math.max(120,n[4])},${Math.max(140,n[5])})`;"
+"ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.stroke();}"
+"if(!showTex){for(let i=0;i<P.length;i++){const p=P[i];if(!p)continue;const n=nodes[i];"
+"ctx.fillStyle=`rgb(${Math.max(80,n[3])},${Math.max(180,n[4])},${Math.max(160,n[5])})`;"
+"ctx.beginPath();ctx.arc(p[0],p[1],Math.max(2,5/p[2])*devicePixelRatio,0,6.28);ctx.fill();}}"
+"requestAnimationFrame(draw);}poll();setInterval(poll,700);draw();"
+"</script></body></html>";
+
+/* Embedded offline-ready MaixVision Web IDE */
+static const char k_index_html[] =
+"<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+"<title>MaixOS P4-EYE IDE</title><style>"
+"*{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}"
+"body{margin:0;background:#0b1020;color:#e2e8f0;display:flex;flex-direction:column;min-height:100vh}"
+"header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;padding:10px 14px;background:#131b31;border-bottom:1px solid #24304f}"
+"header h1{margin:0;font-size:16px;color:#00f5d4}"
+".hud{font-size:12px;color:#94a3b8;display:flex;gap:10px;flex-wrap:wrap}"
+".grid{display:grid;grid-template-columns:360px 1fr;gap:12px;padding:12px;flex:1}"
+"@media(max-width:860px){.grid{grid-template-columns:1fr}}"
+".card{background:#131b31;border:1px solid #24304f;border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px}"
+".vid{width:100%;aspect-ratio:4/3;background:#000;border-radius:8px;object-fit:contain;border:1px solid #2d3c60}"
+".row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}"
+"button,select,input{background:#1e293b;color:#f8fafc;border:1px solid #334155;border-radius:6px;padding:6px 10px;font-size:12px;cursor:pointer}"
+"button:hover{border-color:#00f5d4}button.pri{background:#0f766e;border-color:#14b8a6}button.red{background:#7f1d1d;border-color:#ef4444}"
+"textarea{width:100%;min-height:280px;flex:1;background:#090d1a;color:#a5f3fc;border:1px solid #24304f;border-radius:8px;padding:10px;font-family:monospace;font-size:13px;resize:vertical}"
+"pre{margin:0;height:130px;overflow:auto;background:#050811;color:#86efac;border:1px solid #1e293b;border-radius:8px;padding:8px;font-size:12px;white-space:pre-wrap}"
+"</style></head><body>"
+"<header><h1>MaixOS P4-EYE (MaixPy v4 IDE)</h1><div class='hud' id='hud'>Loading...</div></header>"
+"<div class='grid'>"
+"<div class='card'>"
+"<img id='stream' class='vid' alt='Live Camera Stream'>"
+"<div class='row'>"
+"<button onclick=\"setApp('camera')\">Camera</button>"
+"<button onclick=\"setApp('face')\">Face AI</button>"
+"<button onclick=\"setApp('person')\">Person AI</button>"
+"<button onclick=\"setApp('blobs')\">Blobs</button>"
+"<button onclick=\"setApp('qr')\">QR</button>"
+"<button onclick=\"setApp('line')\">Line/Edge</button>"
+"<button onclick=\"setApp('vec3d')\">3D Vec</button>"
+"<button onclick=\"setApp('audio')\">Mic</button>"
+"<button onclick=\"setApp('ble')\">BLE</button>"
+"<button onclick=\"setApp('launcher')\">Launcher</button>"
+"<a href='/3d' target='_blank' style='color:#38bdf8;font-size:12px;margin-left:4px'>Open 3D</a>"
+"</div>"
+"<div class='row'>"
+"<button class='pri' onclick='snap()'>Snapshot</button>"
+"<button onclick='recToggle()'>Rec Toggle</button>"
+"<button onclick='ledToggle()'>Fill LED</button>"
+"<a id='dl' href='/snapshot.jpg' target='_blank' style='color:#38bdf8;font-size:12px'>Open JPG</a>"
+"</div>"
+"<div class='row'>"
+"<input id='ssid' placeholder='Wi-Fi SSID' style='flex:1'>"
+"<input id='pass' type='password' placeholder='Password' style='flex:1'>"
+"<button onclick='wifiConnect()'>Connect Wi-Fi</button>"
+"</div>"
+"<div class='row' style='border-top:1px solid #24304f;padding-top:8px'>"
+"<b style='font-size:12px;color:#38bdf8'>BLE (C6)</b>"
+"<span id='bleSt' style='font-size:11px;color:#94a3b8;flex:1'>Loading...</span>"
+"<button class='pri' onclick='bleScan()'>Scan</button>"
+"<button class='red' onclick='bleDisc()'>Disc</button>"
+"</div>"
+"<div class='row'>"
+"<select id='bleDevs' style='flex:1'></select>"
+"<button onclick='bleConn()'>Pair/Conn</button>"
+"<button onclick=\"bleVol('down')\">V-</button>"
+"<button onclick=\"bleVol('mute')\">Mute</button>"
+"<button onclick=\"bleVol('up')\">V+</button>"
+"</div>"
+"</div>"
+"<div class='card'>"
+"<div class='row'>"
+"<select id='files' onchange='loadFile()' style='flex:1'></select>"
+"<input id='fname' value='/spiffs/custom.py' style='width:160px'>"
+"<button onclick='saveFile()'>Save</button>"
+"<button class='pri' onclick='runCode()'>Run (Ctrl+Enter)</button>"
+"<button class='red' onclick='stopCode()'>Stop</button>"
+"</div>"
+"<textarea id='code' spellcheck='false'>from maix import camera, display, image, nn, app, time\n\n"
+"cam = camera.Camera(320, 240)\ndisp = display.Display()\ndet = nn.Retinaface(model='face')\n"
+"while not app.need_exit():\n    img = cam.read()\n    objs = det.detect(img, conf_th=0.5)\n"
+"    for o in objs:\n        img.draw_rect(o.x, o.y, o.w, o.h, image.COLOR_GREEN, 2)\n"
+"        if o.points:\n            img.draw_keypoints(o.points, image.COLOR_YELLOW, 2)\n"
+"    img.draw_string(6, 6, f'Faces:{len(objs)} {time.fps():.1f}fps', image.COLOR_WHITE)\n"
+"    disp.show(img)\n</textarea>"
+"<pre id='con'>Ready. Connect to TCP port 5555 for MaixCAM2 CommProtocol frames.</pre>"
+"</div></div>"
+"<script>"
+"const $=id=>document.getElementById(id);"
+"const sp=location.port?(parseInt(location.port)+1):81;$('stream').src='http://'+location.hostname+':'+sp+'/stream';"
+"async function api(u,m='GET',b=null){const r=await fetch(u,{method:m,body:b});return r.text();}"
+"async function refresh(){try{"
+"const s=JSON.parse(await api('/api/status'));"
+"$('hud').textContent=`App:${s.app} | ${s.fps.toFixed(1)}fps | Bat:${s.bat_mv}mV | PSRAM:${Math.round(s.psram/1024)}KB | IP:${s.ip} | SD:${s.sd?'OK':'SPIFFS'} | LED:${s.led?'ON':'OFF'}`;"
+"const c=await api('/api/console');if(c&&c!==$('con').textContent){$('con').textContent=c;$('con').scrollTop=$('con').scrollHeight;}"
+"}catch(e){}}"
+"async function refreshFiles(){try{"
+"const list=JSON.parse(await api('/api/files'));"
+"$('files').innerHTML=list.map(f=>`<option value='${f}'>${f}</option>`).join('');"
+"}catch(e){}}"
+"async function loadFile(){const p=$('files').value;if(!p)return;$('fname').value=p;$('code').value=await api('/api/file?path='+encodeURIComponent(p));}"
+"async function saveFile(){const p=$('fname').value;await api('/api/file?path='+encodeURIComponent(p),'POST',$('code').value);refreshFiles();}"
+"async function runCode(){await api('/api/run','POST',$('code').value);}"
+"async function stopCode(){await api('/api/stop','POST','');}"
+"async function setApp(a){await api('/api/app','POST',a);}"
+"async function snap(){alert(await api('/api/photo','POST',''));}"
+"async function recToggle(){alert(await api('/api/record','POST',''));}"
+"async function ledToggle(){await api('/api/led','POST','toggle');}"
+"async function wifiConnect(){const j=JSON.stringify({ssid:$('ssid').value,pass:$('pass').value});alert(await api('/api/wifi/connect','POST',j));}"
+"async function refreshBle(){try{const b=JSON.parse(await api('/api/ble/status'));"
+"let tags=[];if(b.has_pacs||b.has_ascs)tags.push('LEA');if(b.has_vcs)tags.push('VCS');if(b.battery_pct>=0)tags.push('Bat:'+b.battery_pct+'%');if(b.vcs_volume>=0)tags.push('Vol:'+Math.round(b.vcs_volume*100/255)+'%');"
+"$('bleSt').textContent=b.status+(tags.length?' ['+tags.join(' ')+']':'');"
+"const sel=$('bleDevs'),prev=sel.value;"
+"sel.innerHTML=(b.devices||[]).map(d=>`<option value='${d.addr}|${d.addr_type}'>${d.le_audio?'[LEA] ':''}${d.name} (${d.rssi}dB)</option>`).join('');"
+"if(prev)sel.value=prev;}catch(e){}}"
+"async function bleScan(){await api('/api/ble/scan','POST','start');refreshBle();}"
+"async function bleDisc(){await api('/api/ble/disconnect','POST','');refreshBle();}"
+"async function bleConn(){const v=$('bleDevs').value;if(!v)return;const [addr,t]=v.split('|');await api('/api/ble/connect','POST',JSON.stringify({addr,addr_type:parseInt(t)||0}));refreshBle();}"
+"async function bleVol(op){await api('/api/ble/volume','POST',JSON.stringify({op}));refreshBle();}"
+"$('code').addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();runCode();}});"
+"refreshFiles();refresh();refreshBle();setInterval(()=>{refresh();refreshBle();},1500);"
+"</script></body></html>";
+
+static char *read_req_body(httpd_req_t *req, size_t max_len)
+{
+    if (req->content_len == 0 || req->content_len > max_len) return NULL;
+    char *buf = (char *)heap_caps_malloc(req->content_len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) return NULL;
+    size_t got = 0;
+    while (got < req->content_len) {
+        int r = httpd_req_recv(req, buf + got, req->content_len - got);
+        if (r <= 0) {
+            free(buf);
+            return NULL;
+        }
+        got += (size_t)r;
+    }
+    buf[got] = '\0';
+    return buf;
+}
+
+static esp_err_t h_index(httpd_req_t *req)
+{
+    /* On WLAN Hotspot (192.168.4.1) when SoftAP is active, transmit full-screen live image;
+     * keep the full Web IDE untouched at /ide (and at / over STA Wi-Fi). */
+    char host[64] = {0};
+    bool is_hotspot = false;
+    if (maix_wifi_is_ap_enabled() && httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) == ESP_OK) {
+        if (strncmp(host, "192.168.4.1", 11) == 0) {
+            is_hotspot = true;
+        }
+    }
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, is_hotspot ? k_fullscreen_html : k_index_html, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t h_ide(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, k_index_html, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t h_live_full(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, k_fullscreen_html, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t h_status(httpd_req_t *req)
+{
+    maix_wifi_status_t wst;
+    maix_wifi_get_status(&wst);
+    maix_cam_status_t cst;
+    maix_cam_get_status(&cst);
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "app", maix_ui_app_name(maix_ui_get_app()));
+    cJSON_AddBoolToObject(root, "py_running", maix_py_is_running());
+    cJSON_AddNumberToObject(root, "fps", cst.fps);
+    cJSON_AddNumberToObject(root, "zoom", cst.zoom);
+    cJSON_AddNumberToObject(root, "exposure_us", cst.exposure_us);
+    char exp_str[16];
+    maix_cam_format_exposure(cst.exposure_us, exp_str, sizeof(exp_str));
+    cJSON_AddStringToObject(root, "exposure", exp_str);
+    cJSON_AddStringToObject(root, "sr_mode", maix_cam_sr_mode_name(cst.sr_mode));
+    cJSON_AddBoolToObject(root, "xor_contrast", cst.xor_contrast);
+    cJSON_AddBoolToObject(root, "recording", cst.recording);
+    cJSON_AddNumberToObject(root, "bat_mv", maix_hw_battery_mv());
+    cJSON_AddNumberToObject(root, "psram", (double)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    cJSON_AddNumberToObject(root, "heap", (double)esp_get_free_heap_size());
+    cJSON_AddStringToObject(root, "ip", maix_wifi_best_ip());
+    cJSON_AddStringToObject(root, "ap_ssid", wst.ap_ssid);
+    cJSON_AddBoolToObject(root, "ap_enabled", wst.ap_enabled);
+    cJSON_AddBoolToObject(root, "ap_active", wst.ap_active);
+    cJSON_AddBoolToObject(root, "sd", maix_hw_sd_mounted());
+    cJSON_AddBoolToObject(root, "led", maix_hw_get_led());
+    cJSON_AddNumberToObject(root, "led_pct", maix_hw_get_led_pct());
+    cJSON_AddNumberToObject(root, "comm_clients", maix_comm_client_count());
+
+    char *txt = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, txt ? txt : "{}");
+    free(txt);
+    return err;
+}
+
+static esp_err_t h_console(httpd_req_t *req)
+{
+    char *buf = (char *)heap_caps_malloc(8192, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) return httpd_resp_send_500(req);
+    size_t n = maix_py_console_read(buf, 8192);
+    httpd_resp_set_type(req, "text/plain");
+    esp_err_t err = httpd_resp_send(req, buf, (ssize_t)n);
+    free(buf);
+    return err;
+}
+
+static esp_err_t h_run(httpd_req_t *req)
+{
+    char *code = read_req_body(req, 64 * 1024);
+    if (!code) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty code");
+    maix_py_console_clear();
+    maix_ui_enter_py_live();
+    esp_err_t err = maix_py_run_code(code, "web_ide.py");
+    free(code);
+    return httpd_resp_sendstr(req, err == ESP_OK ? "OK" : "ERR");
+}
+
+static esp_err_t h_stop(httpd_req_t *req)
+{
+    maix_py_stop();
+    maix_ui_set_app(MAIX_APP_LAUNCHER);
+    return httpd_resp_sendstr(req, "STOPPED");
+}
+
+static esp_err_t h_app(httpd_req_t *req)
+{
+    char *b = read_req_body(req, 64);
+    if (!b) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad app");
+    if (strcmp(b, "camera") == 0) maix_ui_set_app(MAIX_APP_CAMERA);
+    else if (strcmp(b, "yolo11") == 0 || strcmp(b, "yolo") == 0) maix_ui_set_app(MAIX_APP_YOLO11);
+    else if (strcmp(b, "pose") == 0) maix_ui_set_app(MAIX_APP_POSE);
+    else if (strcmp(b, "seg") == 0 || strcmp(b, "obb") == 0) maix_ui_set_app(MAIX_APP_SEG_OBB);
+    else if (strcmp(b, "face") == 0) maix_ui_set_app(MAIX_APP_FACE_AI);
+    else if (strcmp(b, "face_rec") == 0) maix_ui_set_app(MAIX_APP_FACE_REC);
+    else if (strcmp(b, "hand") == 0) maix_ui_set_app(MAIX_APP_HAND_AI);
+    else if (strcmp(b, "ocr") == 0) maix_ui_set_app(MAIX_APP_PP_OCR);
+    else if (strcmp(b, "nanotrack") == 0) maix_ui_set_app(MAIX_APP_NANOTRACK);
+    else if (strcmp(b, "self_learn") == 0) maix_ui_set_app(MAIX_APP_SELF_LEARN);
+    else if (strcmp(b, "person") == 0) maix_ui_set_app(MAIX_APP_PERSON_AI);
+    else if (strcmp(b, "blobs") == 0) maix_ui_set_app(MAIX_APP_BLOBS);
+    else if (strcmp(b, "qr") == 0) maix_ui_set_app(MAIX_APP_QR);
+    else if (strcmp(b, "line") == 0) maix_ui_set_app(MAIX_APP_LINE_EDGE);
+    else if (strcmp(b, "vec3d") == 0) maix_ui_set_app(MAIX_APP_VEC3D);
+    else if (strcmp(b, "audio") == 0) maix_ui_set_app(MAIX_APP_AUDIO);
+    else if (strcmp(b, "ble") == 0) maix_ui_set_app(MAIX_APP_BLE);
+    else if (strcmp(b, "bench") == 0) maix_ui_set_app(MAIX_APP_BENCHMARK);
+    else maix_ui_set_app(MAIX_APP_LAUNCHER);
+    free(b);
+    return httpd_resp_sendstr(req, "OK");
+}
+
+static esp_err_t h_models(httpd_req_t *req)
+{
+    maix_mud_info_t list[32];
+    int n = maix_ai_list_models(list, 32);
+    maix_ai_status_t st;
+    maix_ai_get_status(&st);
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "chip", "Kendryte K230 (RV64GC+RVV1.0+6TOPS KPU)");
+    cJSON_AddStringToObject(root, "active_model", st.active_name);
+    cJSON_AddBoolToObject(root, "kpu_hw_ready", st.kpu_hw_ready);
+    cJSON_AddBoolToObject(root, "ai2d_hw_active", st.ai2d_hw_active);
+    cJSON_AddBoolToObject(root, "dual_buff", st.dual_buff_enabled);
+    cJSON_AddNumberToObject(root, "last_ai2d_ms", st.last_ai2d_ms);
+    cJSON_AddNumberToObject(root, "last_kpu_ms", st.last_kpu_ms);
+    cJSON_AddNumberToObject(root, "maixvision_ws_port", maixvision_get_port());
+    cJSON *arr = cJSON_AddArrayToObject(root, "models");
+    for (int i = 0; i < n; ++i) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "id", list[i].id);
+        cJSON_AddStringToObject(o, "name", list[i].name);
+        cJSON_AddStringToObject(o, "type", list[i].model_type);
+        cJSON_AddStringToObject(o, "kmodel", list[i].model_path);
+        cJSON_AddNumberToObject(o, "input_w", list[i].input_w);
+        cJSON_AddNumberToObject(o, "input_h", list[i].input_h);
+        cJSON_AddBoolToObject(o, "installed", list[i].kmodel_exists);
+        cJSON_AddItemToArray(arr, o);
+    }
+    char *txt = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, txt ? txt : "{}");
+    free(txt);
+    return err;
+}
+
+static esp_err_t h_model_select(httpd_req_t *req)
+{
+    char *b = read_req_body(req, 128);
+    if (!b) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad model");
+    bool ok = maix_ai_select_model_by_id(b);
+    free(b);
+    return httpd_resp_sendstr(req, ok ? "OK" : "NOT_FOUND");
+}
+
+static esp_err_t h_bench(httpd_req_t *req)
+{
+    k230_accel_info_t bi;
+    k230_accel_benchmark(&bi);
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "rvv_1_0", bi.has_rvv);
+    cJSON_AddBoolToObject(root, "openmp", bi.has_openmp);
+    cJSON_AddNumberToObject(root, "omp_threads", bi.omp_threads);
+    cJSON_AddNumberToObject(root, "rgb_conv_mpix_s", bi.rgb_conv_mpix_s);
+    cJSON_AddNumberToObject(root, "xor_mpix_s", bi.xor_mpix_s);
+    cJSON_AddNumberToObject(root, "upscale_mpix_s", bi.upscale_mpix_s);
+    cJSON_AddNumberToObject(root, "cosine_mops_s", bi.cosine_mops_s);
+    char *txt = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, txt ? txt : "{}");
+    free(txt);
+    return err;
+}
+
+static esp_err_t h_led(httpd_req_t *req)
+{
+    char *b = read_req_body(req, 32);
+    int pct = -1;
+    if (b) {
+        if (strcmp(b, "on") == 0) pct = 100;
+        else if (strcmp(b, "off") == 0) pct = 0;
+        else if (strcmp(b, "toggle") == 0 || strcmp(b, "cycle") == 0) pct = maix_hw_cycle_led_pct();
+        else pct = atoi(b);
+        free(b);
+    } else {
+        pct = maix_hw_cycle_led_pct();
+    }
+    if (pct >= 0) maix_hw_set_led_pct(pct);
+    char resp[16];
+    snprintf(resp, sizeof(resp), "%d%%", maix_hw_get_led_pct());
+    return httpd_resp_sendstr(req, resp);
+}
+
+static esp_err_t h_photo(httpd_req_t *req)
+{
+    char path[96] = {0};
+    if (maix_cam_capture_photo(path, sizeof(path)) == ESP_OK) {
+        return httpd_resp_sendstr(req, path);
+    }
+    return httpd_resp_sendstr(req, "Capture failed");
+}
+
+static esp_err_t h_record(httpd_req_t *req)
+{
+    char path[96] = {0};
+    if (maix_cam_record_toggle(path, sizeof(path)) == ESP_OK) {
+        return httpd_resp_sendstr(req, maix_cam_is_recording() ? path : "Stopped recording");
+    }
+    return httpd_resp_sendstr(req, "Record failed");
+}
+
+static esp_err_t h_snapshot(httpd_req_t *req)
+{
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(192 * 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) return httpd_resp_send_500(req);
+    size_t len = 0;
+    if (!maix_cam_get_latest_jpeg(buf, 192 * 1024, &len)) {
+        free(buf);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no frame");
+    }
+    httpd_resp_set_type(req, "image/jpeg");
+    esp_err_t err = httpd_resp_send(req, (const char *)buf, (ssize_t)len);
+    free(buf);
+    return err;
+}
+
+static esp_err_t h_files(httpd_req_t *req)
+{
+    cJSON *arr = cJSON_CreateArray();
+    const char *dirs[2] = {MAIX_SD_ROOT "/scripts", MAIX_SPIFFS_ROOT};
+    for (int i = 0; i < 2; i++) {
+        DIR *d = opendir(dirs[i]);
+        if (!d) continue;
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (e->d_name[0] == '.') continue;
+            char full[160];
+            snprintf(full, sizeof(full), "%s/%s", dirs[i], e->d_name);
+            cJSON_AddItemToArray(arr, cJSON_CreateString(full));
+        }
+        closedir(d);
+    }
+    char *txt = cJSON_PrintUnformatted(arr);
+    cJSON_Delete(arr);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, txt ? txt : "[]");
+    free(txt);
+    return err;
+}
+
+static void url_decode(const char *src, char *dst, size_t dst_cap)
+{
+    size_t di = 0;
+    for (size_t i = 0; src[i] && di + 1 < dst_cap; i++) {
+        if (src[i] == '%' && src[i + 1] && src[i + 2]) {
+            char hex[3] = {src[i + 1], src[i + 2], 0};
+            dst[di++] = (char)strtol(hex, NULL, 16);
+            i += 2;
+        } else if (src[i] == '+') {
+            dst[di++] = ' ';
+        } else {
+            dst[di++] = src[i];
+        }
+    }
+    dst[di] = '\0';
+}
+
+static bool extract_path_query(httpd_req_t *req, char *out, size_t cap)
+{
+    char q[256] = {0};
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK) return false;
+    char raw[192] = {0};
+    if (httpd_query_key_value(q, "path", raw, sizeof(raw)) != ESP_OK) return false;
+    url_decode(raw, out, cap);
+    if (strncmp(out, "/spiffs/", 8) != 0 && strncmp(out, "/sdcard/", 8) != 0) return false;
+    if (strstr(out, "..")) return false;
+    return true;
+}
+
+static esp_err_t h_file_get(httpd_req_t *req)
+{
+    char path[160];
+    if (!extract_path_query(req, path, sizeof(path))) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid path");
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) return httpd_resp_send_404(req);
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0 || sz > 64 * 1024) { fclose(f); return httpd_resp_send_500(req); }
+    char *buf = (char *)heap_caps_malloc((size_t)sz + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) { fclose(f); return httpd_resp_send_500(req); }
+    size_t rd = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[rd] = '\0';
+    httpd_resp_set_type(req, "text/plain");
+    esp_err_t err = httpd_resp_send(req, buf, (ssize_t)rd);
+    free(buf);
+    return err;
+}
+
+static esp_err_t h_file_post(httpd_req_t *req)
+{
+    char path[160];
+    if (!extract_path_query(req, path, sizeof(path))) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid path");
+    }
+    char *body = read_req_body(req, 64 * 1024);
+    if (!body) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty body");
+    FILE *f = fopen(path, "wb");
+    if (!f) { free(body); return httpd_resp_send_500(req); }
+    fwrite(body, 1, strlen(body), f);
+    fclose(f);
+    free(body);
+    return httpd_resp_sendstr(req, "SAVED");
+}
+
+static esp_err_t h_wifi_connect(httpd_req_t *req)
+{
+    char *body = read_req_body(req, 512);
+    if (!body) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty");
+    cJSON *j = cJSON_Parse(body);
+    free(body);
+    if (!j) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad json");
+    cJSON *ssid = cJSON_GetObjectItem(j, "ssid");
+    cJSON *pass = cJSON_GetObjectItem(j, "pass");
+    esp_err_t err = ESP_ERR_INVALID_ARG;
+    if (cJSON_IsString(ssid)) {
+        err = maix_wifi_connect(ssid->valuestring, cJSON_IsString(pass) ? pass->valuestring : "", true);
+    }
+    cJSON_Delete(j);
+    return httpd_resp_sendstr(req, err == ESP_OK ? "Connecting..." : "Wi-Fi connect error");
+}
+
+static esp_err_t h_ble_status(httpd_req_t *req)
+{
+    maix_ble_status_t bst;
+    maix_ble_get_status(&bst);
+    maix_ble_dev_t devs[MAIX_BLE_MAX_DEVS];
+    int nd = maix_ble_get_devices(devs, MAIX_BLE_MAX_DEVS);
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "initialized", bst.initialized);
+    cJSON_AddBoolToObject(root, "synced", bst.synced);
+    cJSON_AddBoolToObject(root, "scanning", bst.scanning);
+    cJSON_AddBoolToObject(root, "connecting", bst.connecting);
+    cJSON_AddBoolToObject(root, "connected", bst.connected);
+    cJSON_AddBoolToObject(root, "encrypted", bst.encrypted);
+    cJSON_AddBoolToObject(root, "bonded", bst.bonded);
+    cJSON_AddStringToObject(root, "own_addr", bst.own_addr);
+    cJSON_AddStringToObject(root, "status", bst.status);
+    cJSON_AddStringToObject(root, "peer_name", bst.peer_name);
+    cJSON_AddStringToObject(root, "peer_addr", bst.peer_addr);
+    cJSON_AddNumberToObject(root, "peer_rssi", bst.peer_rssi);
+    cJSON_AddNumberToObject(root, "battery_pct", bst.battery_pct);
+    cJSON_AddBoolToObject(root, "has_pacs", bst.has_pacs);
+    cJSON_AddBoolToObject(root, "has_ascs", bst.has_ascs);
+    cJSON_AddBoolToObject(root, "has_vcs", bst.has_vcs);
+    cJSON_AddBoolToObject(root, "has_mcs", bst.has_mcs);
+    cJSON_AddBoolToObject(root, "has_hid", bst.has_hid);
+    cJSON_AddNumberToObject(root, "vcs_volume", bst.vcs_volume);
+    cJSON_AddBoolToObject(root, "vcs_mute", bst.vcs_mute);
+
+    cJSON *svcs = cJSON_CreateArray();
+    for (int i = 0; i < bst.service_count; i++) {
+        cJSON_AddItemToArray(svcs, cJSON_CreateString(bst.services[i]));
+    }
+    cJSON_AddItemToObject(root, "services", svcs);
+
+    cJSON *arr = cJSON_CreateArray();
+    for (int i = 0; i < nd; i++) {
+        cJSON *d = cJSON_CreateObject();
+        cJSON_AddStringToObject(d, "name", devs[i].name);
+        cJSON_AddStringToObject(d, "addr", devs[i].addr_str);
+        cJSON_AddNumberToObject(d, "addr_type", devs[i].addr_type);
+        cJSON_AddNumberToObject(d, "rssi", devs[i].rssi);
+        cJSON_AddBoolToObject(d, "le_audio", devs[i].is_le_audio);
+        cJSON_AddBoolToObject(d, "hid", devs[i].is_hid);
+        cJSON_AddBoolToObject(d, "connectable", devs[i].connectable);
+        cJSON_AddItemToArray(arr, d);
+    }
+    cJSON_AddItemToObject(root, "devices", arr);
+
+    char *txt = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, txt ? txt : "{}");
+    free(txt);
+    return err;
+}
+
+static esp_err_t h_ble_scan(httpd_req_t *req)
+{
+    char *b = read_req_body(req, 64);
+    esp_err_t err;
+    if (b && strcmp(b, "stop") == 0) {
+        err = maix_ble_scan_stop();
+    } else {
+        err = maix_ble_scan_start(8000);
+    }
+    free(b);
+    return httpd_resp_sendstr(req, err == ESP_OK ? "OK" : "BLE scan err");
+}
+
+static esp_err_t h_ble_connect(httpd_req_t *req)
+{
+    char *body = read_req_body(req, 256);
+    if (!body) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty");
+    cJSON *j = cJSON_Parse(body);
+    free(body);
+    if (!j) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad json");
+    cJSON *addr = cJSON_GetObjectItem(j, "addr");
+    cJSON *atype = cJSON_GetObjectItem(j, "addr_type");
+    esp_err_t err = ESP_ERR_INVALID_ARG;
+    if (cJSON_IsString(addr)) {
+        err = maix_ble_connect(addr->valuestring, cJSON_IsNumber(atype) ? (uint8_t)atype->valueint : 0);
+    }
+    cJSON_Delete(j);
+    return httpd_resp_sendstr(req, err == ESP_OK ? "Connecting..." : "BLE connect err");
+}
+
+static esp_err_t h_ble_disconnect(httpd_req_t *req)
+{
+    esp_err_t err = maix_ble_disconnect();
+    return httpd_resp_sendstr(req, err == ESP_OK ? "Disconnected" : "BLE disconnect err");
+}
+
+static esp_err_t h_ble_volume(httpd_req_t *req)
+{
+    char *body = read_req_body(req, 128);
+    if (!body) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty");
+    cJSON *j = cJSON_Parse(body);
+    free(body);
+    if (!j) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad json");
+    esp_err_t err = ESP_ERR_INVALID_ARG;
+    cJSON *vol = cJSON_GetObjectItem(j, "vol");
+    cJSON *op = cJSON_GetObjectItem(j, "op");
+    if (cJSON_IsNumber(vol)) {
+        int v = vol->valueint;
+        if (v < 0) v = 0;
+        if (v > 255) v = 255;
+        err = maix_ble_set_volume((uint8_t)v);
+    } else if (cJSON_IsString(op)) {
+        if (strcmp(op->valuestring, "up") == 0) err = maix_ble_volume_step(+1);
+        else if (strcmp(op->valuestring, "down") == 0) err = maix_ble_volume_step(-1);
+        else if (strcmp(op->valuestring, "mute") == 0) err = maix_ble_toggle_mute();
+    }
+    cJSON_Delete(j);
+    return httpd_resp_sendstr(req, err == ESP_OK ? "OK" : "VCS unsupported");
+}
+
+static esp_err_t h_vec3d_page(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, k_vec3d_html, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t h_vec3d_model(httpd_req_t *req)
+{
+    char *txt = maix_vec3d_export_threejs_json();
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    esp_err_t err = httpd_resp_sendstr(req, txt ? txt : "{}");
+    free(txt);
+    return err;
+}
+
+static esp_err_t h_vec3d_gltf(httpd_req_t *req)
+{
+    char *txt = maix_vec3d_export_gltf_json();
+    httpd_resp_set_type(req, "model/gltf+json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    esp_err_t err = httpd_resp_sendstr(req, txt ? txt : "{}");
+    free(txt);
+    return err;
+}
+
+static esp_err_t h_vec3d_save(httpd_req_t *req)
+{
+    char path[96] = {0};
+    if (maix_vec3d_save_files(path, sizeof(path)) == ESP_OK) {
+        return httpd_resp_sendstr(req, path);
+    }
+    return httpd_resp_sendstr(req, "Save failed");
+}
+
+static esp_err_t h_vec3d_reset(httpd_req_t *req)
+{
+    maix_vec3d_reset();
+    return httpd_resp_sendstr(req, "RESET");
+}
+
+static esp_err_t h_vec3d_tex(httpd_req_t *req)
+{
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(96 * 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) return httpd_resp_send_500(req);
+    size_t len = 0;
+    if (!maix_vec3d_export_texture_jpeg(buf, 96 * 1024, &len) || len == 0) {
+        free(buf);
+        return httpd_resp_send_404(req);
+    }
+    httpd_resp_set_type(req, "image/jpeg");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    esp_err_t err = httpd_resp_send(req, (const char *)buf, (ssize_t)len);
+    free(buf);
+    return err;
+}
+
+/* Dedicated Port 81 MJPEG Streamer */
+static esp_err_t h_mjpeg_stream(httpd_req_t *req)
+{
+    static const char *CT = "multipart/x-mixed-replace;boundary=frame";
+    httpd_resp_set_type(req, CT);
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+
+    uint8_t *jpg = (uint8_t *)heap_caps_malloc(192 * 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!jpg) return ESP_ERR_NO_MEM;
+
+    char part_hdr[96];
+    esp_err_t res = ESP_OK;
+    while (res == ESP_OK) {
+        size_t len = 0;
+        if (maix_cam_get_latest_jpeg(jpg, 192 * 1024, &len) && len > 0) {
+            int hlen = snprintf(part_hdr, sizeof(part_hdr),
+                                "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
+                                (unsigned)len);
+            res = httpd_resp_send_chunk(req, part_hdr, hlen);
+            if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char *)jpg, (ssize_t)len);
+            if (res == ESP_OK) res = httpd_resp_send_chunk(req, "\r\n", 2);
+        }
+        vTaskDelay(pdMS_TO_TICKS(55));
+    }
+    free(jpg);
+    return res;
+}
+
+esp_err_t maix_web_start(void)
+{
+    if (s_srv_ide) return ESP_OK;
+
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.server_port = 80;
+    cfg.ctrl_port = 32768;
+    cfg.max_uri_handlers = 28;
+    cfg.stack_size = 8192;
+    cfg.lru_purge_enable = true;
+
+    esp_err_t err = httpd_start(&s_srv_ide, &cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Web IDE httpd_start failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    static const httpd_uri_t uris[] = {
+        {"/",                   HTTP_GET,  h_index,          NULL},
+        {"/ide",                HTTP_GET,  h_ide,            NULL},
+        {"/live",               HTTP_GET,  h_live_full,      NULL},
+        {"/api/status",         HTTP_GET,  h_status,         NULL},
+        {"/api/console",      HTTP_GET,  h_console,      NULL},
+        {"/api/run",          HTTP_POST, h_run,          NULL},
+        {"/api/stop",         HTTP_POST, h_stop,         NULL},
+        {"/api/app",          HTTP_POST, h_app,          NULL},
+        {"/api/led",          HTTP_POST, h_led,          NULL},
+        {"/api/photo",        HTTP_POST, h_photo,        NULL},
+        {"/api/record",       HTTP_POST, h_record,       NULL},
+        {"/snapshot.jpg",     HTTP_GET,  h_snapshot,     NULL},
+        {"/api/files",        HTTP_GET,  h_files,        NULL},
+        {"/api/file",         HTTP_GET,  h_file_get,     NULL},
+        {"/api/file",         HTTP_POST, h_file_post,    NULL},
+        {"/api/wifi/connect",   HTTP_POST, h_wifi_connect,   NULL},
+        {"/api/ble/status",     HTTP_GET,  h_ble_status,     NULL},
+        {"/api/ble/scan",       HTTP_POST, h_ble_scan,       NULL},
+        {"/api/ble/connect",    HTTP_POST, h_ble_connect,    NULL},
+        {"/api/ble/disconnect", HTTP_POST, h_ble_disconnect, NULL},
+        {"/api/ble/volume",     HTTP_POST, h_ble_volume,     NULL},
+        {"/3d",                 HTTP_GET,  h_vec3d_page,     NULL},
+        {"/api/vec3d/model",       HTTP_GET,  h_vec3d_model,    NULL},
+        {"/api/vec3d/gltf",        HTTP_GET,  h_vec3d_gltf,     NULL},
+        {"/api/vec3d/texture.jpg", HTTP_GET,  h_vec3d_tex,      NULL},
+        {"/api/vec3d/save",        HTTP_POST, h_vec3d_save,     NULL},
+        {"/api/vec3d/reset",       HTTP_POST, h_vec3d_reset,    NULL},
+        {"/api/models",            HTTP_GET,  h_models,         NULL},
+        {"/api/model/select",      HTTP_POST, h_model_select,   NULL},
+        {"/api/bench",             HTTP_GET,  h_bench,          NULL},
+    };
+    for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
+        httpd_register_uri_handler(s_srv_ide, &uris[i]);
+    }
+
+    httpd_config_t scfg = HTTPD_DEFAULT_CONFIG();
+    scfg.server_port = 81;
+    scfg.ctrl_port = 32769;
+    scfg.max_uri_handlers = 4;
+    scfg.stack_size = 6144;
+    scfg.lru_purge_enable = true;
+    if (httpd_start(&s_srv_stream, &scfg) == ESP_OK) {
+        static const httpd_uri_t s_uri = {"/stream", HTTP_GET, h_mjpeg_stream, NULL};
+        httpd_register_uri_handler(s_srv_stream, &s_uri);
+    }
+
+    ESP_LOGI(TAG, "MaixVision Web IDE on :%u and MJPEG Streamer on :%u/stream",
+             (unsigned)httpd_get_effective_http_port(), (unsigned)httpd_get_effective_stream_port());
+    return ESP_OK;
+}

@@ -1,0 +1,7 @@
+config APP_ENABLE_K230_MAIXCAM2
+    bool "Enable MaixCAM 2 Full Clone for CanMV-K230 (RVV 1.0 + OpenMP + 6 TOPS KPU + MaixPy v4 + MaixVision IDE)"
+    default n
+    help
+      Builds the native RV64GC + RVV 1.0 + OpenMP k230_maixcam2 ELF targeting
+      the Yahboom / CanMV K230 (GC2093 CSI2 + ST7701 640x480 MIPI-DSI + 6 TOPS
+      KPU + Hardware AI2D + PocketPy MaixPy v4 + MaixVision WebSocket IDE).

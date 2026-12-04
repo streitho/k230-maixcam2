@@ -1,0 +1,10 @@
+build/
+k230_sdcard/
+dist_firmware/
+models/*.kmodel
+*.ppm
+*.jpg
+*.mjpeg
+__pycache__/
+*.pyc
+.DS_Store

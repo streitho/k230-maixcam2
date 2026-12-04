@@ -1,0 +1,88 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define MAIX_CAM_W  320
+#define MAIX_CAM_H  240
+
+typedef enum {
+    MAIX_CAM_SR_NONE = 0, /* Default: standard nearest-neighbor crop/scale */
+    MAIX_CAM_SR_FAST = 1, /* Step 1: fast bilinear + inline detail boost (near-zero cost) */
+    MAIX_CAM_SR_HQ   = 2, /* Step 2: Catmull-Rom bicubic + edge-directed residual AI SR */
+    MAIX_CAM_SR_COUNT
+} maix_cam_sr_mode_t;
+
+typedef struct {
+    bool initialized;
+    bool streaming;
+    bool recording;
+    uint16_t sensor_w;
+    uint16_t sensor_h;
+    float fps;
+    float zoom;                 /* 1.0 .. 20.0 */
+    uint32_t exposure_us;       /* Current exposure time in microseconds */
+    bool exp_manual;            /* true = manual shutter, false = auto-evaluated/AE */
+    bool exp_evaluating;        /* true while auto optimum evaluation is running */
+    maix_cam_sr_mode_t sr_mode; /* 0=OFF, 1=FAST, 2=HQ */
+    bool xor_contrast;          /* Neighbor-pixel XOR contrast enhancement */
+    bool hflip;
+    bool vflip;
+    uint32_t frame_count;
+    uint32_t photo_count;
+    uint32_t rec_frames;
+    char status[64];
+    char last_file[96];
+} maix_cam_status_t;
+
+esp_err_t maix_cam_init(void);
+void maix_cam_get_status(maix_cam_status_t *out);
+
+void maix_cam_set_zoom(float zoom);
+void maix_cam_zoom_step(int delta);
+float maix_cam_get_zoom(void);
+
+/* Shutter speed / exposure time (Belichtungszeit) control on OV2710 */
+void maix_cam_exposure_step(int delta); /* +1 = longer exposure, -1 = shorter exposure */
+void maix_cam_exposure_auto_eval(void); /* Evaluate scene & lock optimal exposure time */
+uint32_t maix_cam_get_exposure_us(void);
+bool maix_cam_is_exposure_evaluating(void);
+void maix_cam_format_exposure(uint32_t us, char *out, size_t out_cap);
+void maix_cam_set_sr_mode(maix_cam_sr_mode_t mode);
+maix_cam_sr_mode_t maix_cam_get_sr_mode(void);
+const char *maix_cam_sr_mode_name(maix_cam_sr_mode_t mode);
+void maix_cam_set_xor_contrast(bool enable);
+bool maix_cam_get_xor_contrast(void);
+void maix_cam_set_flip(bool hflip, bool vflip);
+
+/* Capture latest 320x240 RGB565 frame into dst (must be >= 320*240*2 bytes).
+ * Returns true if a real camera frame was copied (or synthetic test card if no sensor). */
+bool maix_cam_read_rgb565(uint16_t *dst, uint16_t w, uint16_t h, uint32_t timeout_ms);
+
+/* Publish a processed/annotated 320x240 RGB565 frame to the HW JPEG streamer
+ * so the Web IDE & MJPEG stream show exact AI/CV/MaixPy overlays! */
+void maix_cam_publish_display_frame(const uint16_t *rgb565, uint16_t w, uint16_t h);
+
+/* Copy the latest HW-encoded JPEG frame (from published display or raw camera) */
+bool maix_cam_get_latest_jpeg(uint8_t *dst, size_t dst_cap, size_t *out_len);
+
+/* Hardware-encode an arbitrary RGB565 buffer (e.g. 320x240 triangle texture atlas) to JPEG */
+bool maix_cam_encode_jpeg_buf(const uint16_t *rgb565, uint16_t w, uint16_t h,
+                              uint8_t quality, uint8_t *dst, size_t dst_cap, size_t *out_len);
+
+/* Save current frame as JPEG photo to SD/SPIFFS */
+esp_err_t maix_cam_capture_photo(char *out_path, size_t out_path_len);
+
+/* Start / stop MJPEG video recording to SD card */
+esp_err_t maix_cam_record_toggle(char *out_path, size_t out_path_len);
+bool maix_cam_is_recording(void);
+
+#ifdef __cplusplus
+}
+#endif
