@@ -201,9 +201,9 @@ float k230_rvv_cosine_similarity_f32(const float * __restrict__ a, const float *
         size_t vl = __riscv_vsetvl_e32m4(n - i);
         vfloat32m4_t va = __riscv_vle32_v_f32m4(a + i, vl);
         vfloat32m4_t vb = __riscv_vle32_v_f32m4(b + i, vl);
-        vdot = __riscv_vfmacc_vv_f32m4(vdot, va, vb, vl);
-        vna  = __riscv_vfmacc_vv_f32m4(vna,  va, va, vl);
-        vnb  = __riscv_vfmacc_vv_f32m4(vnb,  vb, vb, vl);
+        vdot = __riscv_vfmacc_vv_f32m4_tu(vdot, va, vb, vl);
+        vna  = __riscv_vfmacc_vv_f32m4_tu(vna,  va, va, vl);
+        vnb  = __riscv_vfmacc_vv_f32m4_tu(vnb,  vb, vb, vl);
         i += vl;
     }
     size_t vlmax = __riscv_vsetvlmax_e32m4();
